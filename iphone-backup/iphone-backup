@@ -1,0 +1,156 @@
+#!/bin/bash
+# iphone-backup: start a local (Finder-style) iPhone backup over Wi-Fi from the Terminal.
+#
+# Uses Apple's own AppleMobileBackup tool (the same engine as Finder's "Back Up Now"),
+# writing to the normal Finder location so Finder's "Last backup" and Restore keep working.
+#
+# Since iOS 16 the iPhone asks "Trust This Computer?" before EVERY local backup
+# (Apple: https://support.apple.com/en-us/109054). Tap Trust and approve with Face ID
+# (iOS 18.2+) or the passcode within ~5 minutes, otherwise the phone gives up with
+# code 208 ("device locked").
+#
+# Usage: iphone-backup [UDID]
+#   With no UDID (and no IPHONE_UDID in the environment) it uses the iPhone that already has a
+#   Finder backup on this Mac. See README.md: https://github.com/the-dsvolk/mac-tools/tree/main/iphone-backup
+
+set -u
+
+AMB="/System/Library/PrivateFrameworks/MobileDevice.framework/Versions/Current/AppleMobileDeviceHelper.app/Contents/Resources/AppleMobileBackup"
+BACKUPS="$HOME/Library/Application Support/MobileSync/Backup"
+
+case "${1:-}" in
+  -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+esac
+
+plist_get() {  # plist_get KEY FILE
+  /usr/libexec/PlistBuddy -c "Print :'$1'" "$2" 2>/dev/null
+}
+
+# Which iPhone: argument, then $IPHONE_UDID, then the only iPhone with a Finder backup here.
+# Archived backups live in "<UDID>-<date>" folders; only folders named exactly after their
+# device (Info.plist "Target Identifier") are live backups.
+UDID="${1:-${IPHONE_UDID:-}}"
+if [ -z "$UDID" ]; then
+  found=""; n=0
+  for d in "$BACKUPS"/*; do
+    [ -f "$d/Info.plist" ] || continue
+    id="$(plist_get 'Target Identifier' "$d/Info.plist")"
+    [ "$id" = "$(basename "$d")" ] || continue
+    case "$(plist_get 'Product Type' "$d/Info.plist")" in iPhone*) ;; *) continue ;; esac
+    found="$found  $id  $(plist_get 'Device Name' "$d/Info.plist")
+"
+    UDID="$id"; n=$((n + 1))
+  done
+  if [ $n -ne 1 ]; then
+    if [ $n -eq 0 ]; then
+      echo "No iPhone backup found in: $BACKUPS" >&2
+      echo "Do the first backup in Finder, or pass the UDID: iphone-backup <UDID> (see README)." >&2
+    else
+      echo "Several iPhones have backups on this Mac. Pick one: iphone-backup <UDID>" >&2
+      printf '%s' "$found" >&2
+    fi
+    exit 1
+  fi
+fi
+DIR="$BACKUPS/$UDID"
+
+# Status.plist is rewritten by the backup engine itself (Date + SnapshotState).
+# Info.plist's "Last Backup Date" is only written by Finder, NOT by AppleMobileBackup,
+# so it can't be used to judge success; we update it ourselves after a good backup.
+last_backup() {
+  /usr/libexec/PlistBuddy -c "Print :Date" "$DIR/Status.plist" 2>/dev/null || echo "none"
+}
+snapshot_state() {
+  /usr/libexec/PlistBuddy -c "Print :SnapshotState" "$DIR/Status.plist" 2>/dev/null || echo "unknown"
+}
+
+notify() {
+  osascript -e "display notification \"$1\" with title \"iPhone backup\"" >/dev/null 2>&1 || true
+}
+
+[ -x "$AMB" ] || { echo "AppleMobileBackup not found at: $AMB" >&2; exit 1; }
+
+if pgrep -x AppleMobileBackup >/dev/null; then
+  echo "A backup is already running (Finder or another iphone-backup). Wait for it to finish." >&2
+  exit 1
+fi
+
+if [ ! -f "$DIR/Info.plist" ]; then
+  echo "Note: no existing backup at $DIR, so this will be a FULL backup (~100+ GB, can take hours over Wi-Fi)."
+fi
+
+before="$(last_backup)"
+echo "iPhone:        $UDID"
+echo "Last backup:   $before"
+echo
+echo ">>> Look at your iPhone now: tap \"Trust\" and approve with Face ID (or passcode)."
+echo ">>> You have about 5 minutes. Keep the phone on the same Wi-Fi, near the Mac."
+echo
+
+start=$(date +%s)
+"$AMB" --backup --target "$UDID" &
+pid=$!
+
+# Progress every 10 s, phase inferred from the backup process's network traffic:
+#   1. waiting for Trust   - almost no traffic
+#   2. sending index       - Mac -> iPhone grows (old Manifest.db, ~220 MB)
+#   3. iPhone preparing    - upload done, nothing coming back yet (took ~4-5 min in tests)
+#   4. receiving           - iPhone -> Mac grows
+(
+  MB=1000000; INT=10
+  prev_rx=0; prev_tx=0; idle=0
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep $INT
+    kill -0 "$pid" 2>/dev/null || break
+    line=$(nettop -P -L 1 -p "$pid" -J bytes_in,bytes_out 2>/dev/null | tail -1)
+    rx=$(echo "$line" | cut -d, -f2); tx=$(echo "$line" | cut -d, -f3)
+    case "$rx$tx" in ''|*[!0-9]*) rx=$prev_rx; tx=$prev_tx ;; esac
+    el=$(( $(date +%s) - start )); t=$(printf '%3dm%02ds' $((el/60)) $((el%60)))
+    if [ "$rx" -ge $MB ]; then
+      d=$(( rx - prev_rx ))
+      if [ $d -gt 0 ]; then
+        idle=0
+        printf '  %s  [4/4] receiving data: %d MB  (%d.%d MB/s)\n' "$t" $((rx/MB)) $((d/MB/INT)) $(( (d*10/MB/INT) % 10 ))
+      else
+        idle=$((idle + INT))
+        if [ $idle -lt 180 ]; then
+          printf '  %s  [4/4] receiving data: %d MB  (paused %ds: iPhone gathering next files, normal)\n' "$t" $((rx/MB)) $idle
+        else
+          printf '  %s  [4/4] receiving data: %d MB  (no data for %ds: Wi-Fi drop? keep the phone near the Mac)\n' "$t" $((rx/MB)) $idle
+        fi
+      fi
+    elif [ "$tx" -gt "$prev_tx" ] && [ "$tx" -ge $MB ]; then
+      printf '  %s  [2/4] sending backup index to iPhone: %d MB\n' "$t" $((tx/MB))
+    elif [ "$tx" -ge $MB ]; then
+      printf '  %s  [3/4] iPhone preparing (working out what changed, usually 3-5 min)...\n' "$t"
+    else
+      printf '  %s  [1/4] waiting for approval: tap "Trust" on the iPhone (Face ID / passcode)...\n' "$t"
+    fi
+    prev_rx=$rx; prev_tx=$tx
+  done
+) &
+progress=$!
+
+trap 'echo; echo "Cancelling backup..."; kill "$pid" 2>/dev/null; kill "$progress" 2>/dev/null; exit 130' INT TERM
+
+wait "$pid"; rc=$?
+kill "$progress" 2>/dev/null; wait "$progress" 2>/dev/null
+
+el=$(( $(date +%s) - start ))
+after="$(last_backup)"
+echo
+if [ $rc -eq 0 ] && [ "$after" != "$before" ] && [ "$(snapshot_state)" = "finished" ]; then
+  # Mirror Finder: record the date in Info.plist so Finder's "Last backup" is correct.
+  /usr/libexec/PlistBuddy -c "Set :'Last Backup Date' $after" "$DIR/Info.plist" 2>/dev/null \
+    || echo "   (couldn't update Finder's Last Backup Date in Info.plist; the backup itself is fine)"
+  echo "✅ Backup finished in $((el/60))m$((el%60))s. Last backup: $after"
+  notify "Backup finished ($((el/60)) min)"
+else
+  echo "❌ Backup failed (exit $rc) after $((el/60))m$((el%60))s. Last backup still: $after"
+  if [ $el -ge 280 ] && [ $el -le 400 ]; then
+    echo "   Timed out after ~5 minutes: most likely \"Trust\" wasn't approved on the iPhone in time (code 208)."
+  fi
+  echo "   Details: log show --last 15m --style compact --predicate 'process == \"AppleMobileBackup\"' | grep -E 'error|response'"
+  notify "Backup FAILED (exit $rc)"
+  exit 1
+fi
